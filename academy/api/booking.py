@@ -2,6 +2,52 @@ import frappe
 from frappe import _
 from frappe.utils import getdate, nowdate
 import random
+from academy.api.utils import _send_booking_email
+
+def _check_hall_clash(hall, event_date, start_time, end_time, ignore_booking=None, ignore_event_planning=None):
+	query = """
+		SELECT c.name, c.parent, c.hall, c.event_date, c.event_start_time, c.event_end_time
+		FROM `tabEvent Planning Child` c
+		JOIN `tabBooking` p ON c.parent = p.name
+		WHERE c.hall = %s AND c.event_date = %s
+		AND IFNULL(p.is_submitted, 1) = 1 
+		AND p.is_rejected = 0 
+		AND p.is_cancelled = 0
+		AND IFNULL(c.is_deleted, 0) = 0
+		AND (
+			CAST(%s AS TIME) < c.event_end_time AND CAST(%s AS TIME) > c.event_start_time
+		)
+	"""
+	params = [hall, event_date, start_time, end_time]
+	
+	if ignore_booking:
+		query += " AND p.name != %s"
+		params.append(ignore_booking)
+	
+	if ignore_event_planning:
+		query += " AND c.name != %s"
+		params.append(ignore_event_planning)
+		
+	return frappe.db.sql(query, tuple(params), as_dict=True)
+
+@frappe.whitelist()
+def check_hall_availability(hall, event_date, start_time, end_time, booking_id=None, event_planning_name=None):
+	"""
+	API to check if a hall is available on a specific date and time.
+	"""
+	clashes = _check_hall_clash(hall, event_date, start_time, end_time, ignore_booking=booking_id, ignore_event_planning=event_planning_name)
+	
+	if clashes:
+		c = clashes[0]
+		frappe.local.response['http_status_code'] = 409
+		return {
+			"available": False,
+			"message": _("Hall '{0}' is already booked on {1} between {2} and {3} (Booking: {4})").format(
+				hall, event_date, c.event_start_time, c.event_end_time, c.parent
+			),
+			"clashes": clashes
+		}
+	return {"available": True, "message": "Hall is available"}
 
 @frappe.whitelist()
 def create_booking(**kwargs):
@@ -27,7 +73,7 @@ def create_booking(**kwargs):
 		data['event_status'] = 'Pending'
 		
 		# Ensure new fields are included if passed (explicitly listing valid fields is safer but kwargs.copy covers it)
-		# Fields: merilian_code, full_name, email, contact_number, mats_request_number, mats_event
+		# Fields: merilian_code, full_name, email, contact_number, mats_request_number, mats_event, hands_on_requirement
 		
 		# 3. Approver Logic
 		academy = data.get('academy')
@@ -81,17 +127,65 @@ def create_booking(**kwargs):
 		# but if passed as list/dict from frappe.call/json, it works directly.
 		# Ideally the client sends proper JSON.
 
+		# Validation for Hall Clash (Optimized)
+		event_planning = data.get('event_planning')
+		if isinstance(event_planning, str):
+			import json
+			try:
+				event_planning = json.loads(event_planning)
+				data['event_planning'] = event_planning
+			except:
+				pass
+		
+		if event_planning and isinstance(event_planning, list):
+			for row in event_planning:
+				hall = row.get("hall")
+				event_date = row.get("event_date")
+				start_time = row.get("event_start_time")
+				end_time = row.get("event_end_time")
+				
+				if hall and event_date and start_time and end_time:
+					clashes = _check_hall_clash(hall, event_date, start_time, end_time, ignore_booking=booking_id)
+					if clashes:
+						c = clashes[0]
+						frappe.throw(_("Hall '{0}' is already booked on {1} between {2} and {3}. Please select a different time.").format(
+							hall, event_date, c.get("event_start_time"), c.get("event_end_time")
+						))
+
 		# 4. Create Document
 		doc = frappe.get_doc(data)
 		doc.insert(ignore_permissions=True) # or False depending on need. Using True for now to strict API control.
 
 		# Log Action
-		# log_booking_action needs to be defined in scope or imported
-		# Assuming it's in the same file now
 		try:
 			log_booking_action(doc.name, "Created", status="Pending", comment="Initial Request from Create Booking")
 		except:
 			pass
+
+		# ── EMAIL: Trigger 1 — Booking Submitted ──
+		try:
+			# To Requestor
+			_send_booking_email(
+				to=[doc.email or doc.owner],
+				subject="Booking Submitted",
+				message="Your booking has been submitted successfully and is now awaiting approval.",
+				doc=doc,
+				recipient_name=doc.full_name or frappe.utils.get_fullname(doc.owner),
+				redirect_path="/my-bookings"
+			)
+			# To First Approver
+			first_approver_email = approval_matrix.approvers[0].approver_name
+			first_approver_fullname = frappe.db.get_value("User", first_approver_email, "full_name") or first_approver_email
+			_send_booking_email(
+				to=[first_approver_email],
+				subject="Action Required: New Booking Approval",
+				message="A new booking requires your approval. Please review the details below.",
+				doc=doc,
+				recipient_name=first_approver_fullname,
+				redirect_path="/bookings"
+			)
+		except Exception as e:
+			frappe.log_error(title="Booking Submit Email Error", message=str(e))
 
 		return {
 			"message": "Booking Created Successfully",
@@ -136,7 +230,7 @@ def log_booking_action(booking_id, action, comment=None, remark=None, status=Non
 			
 			# If action implies approval
 			if action in ["Approved", "Rejected", "Cancellation Approved", "Cancellation Rejected"]:
-				user_role = "Approver"
+				user_role = "Admin"
 		except:
 			pass
 
@@ -306,8 +400,14 @@ def get_booking_list(page_number=1, page_length=20, academy=None, hall=None, sta
 		if status and status != "all":
 			filters.append(["Booking", "event_status", "=", status])
 
+		or_filters = []
 		if search_name:
-			filters.append(["Booking", "booking_id", "like", f"%{search_name}%"])
+			or_filters = [
+				["Booking", "booking_id", "like", f"%{search_name}%"],
+				["Booking", "academy", "like", f"%{search_name}%"],
+				["Booking", "event_title", "like", f"%{search_name}%"],
+				["Booking", "full_name", "like", f"%{search_name}%"]
+			]
 
 		if hall and hall != "all":
 			booking_names_with_hall = frappe.get_all(
@@ -334,6 +434,7 @@ def get_booking_list(page_number=1, page_length=20, academy=None, hall=None, sta
 		data = frappe.get_list(
 			"Booking",
 			filters=filters,
+			or_filters=or_filters,
 			fields=[
 				"name", "booking_id", "academy", "event_title", "event_status",
 				"event_start_date", "event_end_date", "overall_status", "creation", "owner","booking_status"
@@ -350,7 +451,7 @@ def get_booking_list(page_number=1, page_length=20, academy=None, hall=None, sta
 
 
 		# Fetch Total Count using ORM
-		total_count = frappe.db.count("Booking", filters=filters)
+		total_count = len(frappe.get_all("Booking", filters=filters, or_filters=or_filters, pluck="name"))
 
 		return {
 			"data": data,
@@ -390,13 +491,19 @@ def get_booking_details(booking_id=None):
 		
 		# Ensure the user has permission to view this document
 		user = frappe.session.user
-		if user != "Administrator" and user != doc.owner:
-			roles = frappe.get_roles(user)
-			if "Academy Admin" not in roles and "System Manager" not in roles:
-				frappe.local.response['http_status_code'] = 403
-				return {"message": "You are not authorized to view this booking."}
+		# if user != "Administrator" and user != doc.owner:
+		# 	roles = frappe.get_roles(user)
+		# 	if "Academy Admin" not in roles and "System Manager" not in roles:
+		# 		frappe.local.response['http_status_code'] = 403
+		# 		return {"message": "You are not authorized to view this booking."}
 
 		doc_dict = doc.as_dict()
+		
+		# Check if current user is owner (case and whitespace insensitive)
+		doc_dict["is_owner"] = bool(str(user).strip().lower() == str(doc.owner).strip().lower())
+		
+		# Explicitly include hands_on_requirement
+		doc_dict["hands_on_requirement"] = doc.hands_on_requirement
 		
 		# Fetch Vertical Name (Company Name)
 		if doc.vertical:
@@ -450,9 +557,27 @@ def get_booking_details(booking_id=None):
 			and not doc.cancel_request
 			and doc.event_status == "Approved"
 			and doc.event_start_date
-			and getdate(doc.event_start_date) > getdate(nowdate())
+			# and getdate(doc.event_start_date) > getdate(nowdate())
 		)
 		doc_dict["is_cancellable"] = bool(is_cancellable)
+
+		# Can edit: Academy Admin and event end date not passed (or not set)
+		roles = frappe.get_roles(user)
+		# can_edit = "Academy Admin" in roles and (not doc.event_end_date or getdate(doc.event_end_date) >= getdate(nowdate()))
+		can_edit = "Academy Admin" in roles
+		doc_dict["can_edit"] = bool(can_edit)
+
+		# Filter out deleted event_planning rows
+		if "event_planning" in doc_dict:
+			doc_dict["event_planning"] = [row for row in doc_dict["event_planning"] if not row.get("is_deleted")]
+
+		# Count unique days in event_planning
+		unique_days = set()
+		for row in doc_dict.get("event_planning", []):
+			if row.get("event_date"):
+				unique_days.add(row.get("event_date"))
+		
+		doc_dict["planned_days_count"] = len(unique_days)
 
 		if "approver" in doc_dict:
 			del doc_dict["approver"]
@@ -491,7 +616,7 @@ def get_calendar_bookings(start_date=None, end_date=None, academy=None, hall=Non
 			# Using get_all on child table is efficient for filtering parent
 			booking_names = frappe.get_all(
 				"Event Planning Child",
-				filters={"hall": hall},
+				filters={"hall": hall, "is_deleted": 0},
 				pluck="parent",
 				distinct=True
 			)
@@ -538,6 +663,7 @@ def get_calendar_bookings(start_date=None, end_date=None, academy=None, hall=Non
 		frappe.log_error(title="Calendar Booking Error", message=str(e))
 		return []
 
+		
 @frappe.whitelist(allow_guest=True)
 def get_upcoming_bookings():
 	"""
@@ -634,7 +760,7 @@ def get_approver_stats():
 		return {"error": str(e)}
 
 @frappe.whitelist()
-def get_approver_booking_list(page_number=1, page_length=10, status=None, search_name=None, academy=None, hall=None):
+def get_approver_booking_list(page_number=1, page_length=10, status=None, search_name=None, academy=None, hall=None, event_start_date=None, event_end_date=None):
 	"""
 	Fetch list of bookings where current user is Owner OR Approver using Frappe ORM.
 	Supported Filters: Status, Search (Booking ID), Academy, Hall.
@@ -701,8 +827,14 @@ def get_approver_booking_list(page_number=1, page_length=10, status=None, search
 				filters.append(["Booking", "event_status", "=", status])
 
 		# 4. Search Filter
+		or_filters = []
 		if search_name:
-			filters.append(["Booking", "booking_id", "like", f"%{search_name}%"])
+			or_filters = [
+				["Booking", "booking_id", "like", f"%{search_name}%"],
+				["Booking", "academy", "like", f"%{search_name}%"],
+				["Booking", "event_title", "like", f"%{search_name}%"],
+				["Booking", "full_name", "like", f"%{search_name}%"]
+			]
 
 		# 5. Hall Filter (Child Table)
 		if hall and hall != "all":
@@ -731,6 +863,12 @@ def get_approver_booking_list(page_number=1, page_length=10, status=None, search
 					"total_pages": 0
 				}
 
+		# 6. Date Filters
+		if event_start_date:
+			filters.append(["Booking", "event_start_date", ">=", event_start_date])
+		if event_end_date:
+			filters.append(["Booking", "event_end_date", "<=", event_end_date])
+
 		# Apply the final list of allowed booking IDs
 		filters.append(["Booking", "name", "in", list(allowed_ids)])
 
@@ -738,6 +876,7 @@ def get_approver_booking_list(page_number=1, page_length=10, status=None, search
 		data = frappe.get_list(
 			"Booking",
 			filters=filters,
+			or_filters=or_filters,
 			fields=[
 				"name", "booking_id", "academy", "event_title", "event_status", 
 				"event_start_date", "event_end_date", "overall_status", "creation", "owner"
@@ -752,7 +891,7 @@ def get_approver_booking_list(page_number=1, page_length=10, status=None, search
 			row["full_name"] = frappe.utils.get_fullname(row["owner"])
 		
 		# Total Count
-		total_count = frappe.db.count("Booking", filters=filters)
+		total_count = len(frappe.get_all("Booking", filters=filters, or_filters=or_filters, pluck="name"))
 
 		return {
 			"data": data,
@@ -832,11 +971,14 @@ def update_booking_status(booking_id, action, remark=None, request_type="booking
 		current_approver_name = frappe.utils.get_fullname(user)
 
 		# --- Handle Cascade Logic ---
+		requestor_email = doc.email or doc.owner
+		requestor_name = doc.full_name or frappe.utils.get_fullname(doc.owner)
+
 		if action == "Approve":
 			# check if there is a next approver in this specific table
-			if current_index + 1 < len(child_table):
+			if int(current_index) + 1 < len(child_table):
 				# Next approver exists
-				next_approver_row = child_table[current_index + 1]
+				next_approver_row = child_table[int(current_index) + 1]
 				next_approver_row.approver_status = "Awaiting"
 				
 				next_name = frappe.utils.get_fullname(next_approver_row.approver_name)
@@ -845,6 +987,28 @@ def update_booking_status(booking_id, action, remark=None, request_type="booking
 					doc.overall_status = f"Awaiting Cancellation Approval from {next_name}"
 				else:
 					doc.overall_status = f"Awaiting Approval from {next_name}"
+
+				# ── EMAIL: Trigger 2 — Intermediate Approval ──
+				try:
+					_send_booking_email(
+						to=[user],
+						subject="Booking Approved",
+						message="You have approved this booking. It has been forwarded to the next approver.",
+						doc=doc,
+						recipient_name=current_approver_name,
+						redirect_path="/bookings"
+					)
+					_send_booking_email(
+						to=[next_approver_row.approver_name],
+						subject="Action Required: Booking Approval",
+						message="A booking requires your approval. Please review the details below.",
+						doc=doc,
+						recipient_name=next_name,
+						redirect_path="/bookings"
+					)
+				except Exception as e:
+					frappe.log_error(title="Intermediate Approval Email Error", message=str(e))
+
 			else:
 				# --- Last approver approved ---
 				if request_type == "cancel_request":
@@ -853,14 +1017,59 @@ def update_booking_status(booking_id, action, remark=None, request_type="booking
 					doc.booking_status = "Cancellation Approved"
 					doc.cancel_request = 0
 					doc.is_cancelled = 1
-					doc.is_approved = 0  # No longer considered 'Approved' since it's cancelled
+					doc.is_approved = 0
 					doc.overall_status = f"Cancellation Approved By {current_approver_name}"
+
+					# ── EMAIL: Trigger 6 — Cancel Approved (Final) ──
+					try:
+						_send_booking_email(
+							to=[requestor_email],
+							subject="Booking Cancelled",
+							message=f"Your booking has been cancelled. Approved by {current_approver_name}.",
+							doc=doc,
+							recipient_name=requestor_name,
+							redirect_path="/my-bookings",
+							remark=remark
+						)
+						_send_booking_email(
+							to=[user],
+							subject="Cancellation Approved",
+							message="You have approved the cancellation of this booking.",
+							doc=doc,
+							recipient_name=current_approver_name,
+							redirect_path="/bookings"
+						)
+					except Exception as e:
+						frappe.log_error(title="Cancel Approved Email Error", message=str(e))
+
 				else:
 					# Finalize Booking Approval
 					doc.event_status = "Approved"
 					doc.booking_status = "Booking Approved"
 					doc.is_approved = 1
 					doc.overall_status = f"Approved By {current_approver_name}"
+
+					# ── EMAIL: Trigger 3 — Final Approval ──
+					try:
+						_send_booking_email(
+							to=[requestor_email],
+							subject="Booking Approved",
+							message=f"Your booking has been fully approved by {current_approver_name}.",
+							doc=doc,
+							recipient_name=requestor_name,
+							redirect_path="/my-bookings",
+							remark=remark
+						)
+						_send_booking_email(
+							to=[user],
+							subject="Booking Approved",
+							message="You have given final approval for this booking.",
+							doc=doc,
+							recipient_name=current_approver_name,
+							redirect_path="/bookings"
+						)
+					except Exception as e:
+						frappe.log_error(title="Final Approval Email Error", message=str(e))
 
 		elif action == "Reject":
 			# Rejected Logic
@@ -871,7 +1080,6 @@ def update_booking_status(booking_id, action, remark=None, request_type="booking
 					doc.cancel_request = 0
 					doc.overall_status = f"Cancellation Rejected By {current_approver_name}"
 				else:
-					# If it wasn't approved yet? Rare case for cancellation.
 					doc.event_status = "Pending"
 					doc.booking_status = "Cancellation Rejected"
 					doc.overall_status = f"Cancellation Rejected By {current_approver_name}"
@@ -881,6 +1089,29 @@ def update_booking_status(booking_id, action, remark=None, request_type="booking
 				doc.is_rejected = 1
 				doc.booking_status = "Booking Rejected"
 				doc.overall_status = f"Rejected By {current_approver_name}"
+
+			# ── EMAIL: Trigger 4 — Rejection ──
+			try:
+				reject_label = "Cancellation" if request_type == "cancel_request" else "Booking"
+				_send_booking_email(
+					to=[requestor_email],
+					subject=f"{reject_label} Rejected",
+					message=f"Your {reject_label.lower()} has been rejected by {current_approver_name}.",
+					doc=doc,
+					recipient_name=requestor_name,
+					redirect_path="/my-bookings",
+					remark=remark
+				)
+				_send_booking_email(
+					to=[user],
+					subject=f"You Rejected a {reject_label}",
+					message=f"You have rejected this {reject_label.lower()}.",
+					doc=doc,
+					recipient_name=current_approver_name,
+					redirect_path="/bookings"
+				)
+			except Exception as e:
+				frappe.log_error(title="Rejection Email Error", message=str(e))
 
 
 		doc.save(ignore_permissions=True)
@@ -946,8 +1177,14 @@ def get_booking_export(academy=None, hall=None, status=None, search_name=None):
 			filters.append(["Booking", "academy", "=", academy])
 
 		# 3. Search Filter
+		or_filters = []
 		if search_name:
-			filters.append(["Booking", "booking_id", "like", f"%{search_name}%"])
+			or_filters = [
+				["Booking", "booking_id", "like", f"%{search_name}%"],
+				["Booking", "academy", "like", f"%{search_name}%"],
+				["Booking", "event_title", "like", f"%{search_name}%"],
+				["Booking", "full_name", "like", f"%{search_name}%"]
+			]
 
 		# 4. Status Filter
 		if status and status != "all":
@@ -972,7 +1209,7 @@ def get_booking_export(academy=None, hall=None, status=None, search_name=None):
 		# 5. Hall Filter
 		if hall and hall != "all":
 			booking_names_with_hall = frappe.get_all(
-				"Event Planning Child", 
+				"Event Planning Child",
 				filters={"hall": hall}, 
 				pluck="parent",
 				distinct=True
@@ -998,6 +1235,33 @@ def get_booking_export(academy=None, hall=None, status=None, search_name=None):
 
 		if not data:
 			return {"data": []}
+
+		# ---------------------------------------------------------
+		# Helper: Format date to dd/mm/yyyy
+		# ---------------------------------------------------------
+		def _fmt_date(val):
+			"""Convert a date/string value to dd/mm/yyyy, return as-is on failure."""
+			if not val:
+				return val
+			try:
+				d = getdate(val)
+				return d.strftime("%d/%m/%Y")
+			except Exception:
+				return val
+
+		# ---------------------------------------------------------
+		# Fetch Company Names (vertical → Master Company)
+		# ---------------------------------------------------------
+		vertical_ids = list(set([d.vertical for d in data if d.get("vertical")]))
+		company_map = {}
+		if vertical_ids:
+			companies = frappe.get_all(
+				"Master Company",
+				filters={"name": ["in", vertical_ids]},
+				fields=["name", "company_name"]
+			)
+			for c in companies:
+				company_map[c.name] = c.company_name
 
 		# ---------------------------------------------------------
 		# Fetch Child Table Data (Event Planning) & Enrich
@@ -1027,11 +1291,26 @@ def get_booking_export(academy=None, hall=None, status=None, search_name=None):
 			if child.hall and child.hall in hall_map:
 				child["hall_name"] = hall_map[child.hall]
 			
+			# Format event_date in child rows to dd/mm/yyyy
+			if child.get("event_date"):
+				child["event_date"] = _fmt_date(child["event_date"])
+			
 			event_planning_map[child.parent].append(child)
 			
-		# Attach child rows to parent data
+		# Attach child rows to parent data + enrich with company_name & formatted dates
 		for row in data:
 			row["event_planning"] = event_planning_map.get(row.name, [])
+			
+			# Add company_name from vertical
+			vertical = row.get("vertical")
+			if vertical and vertical in company_map:
+				row["company_name"] = company_map[vertical]
+			else:
+				row["company_name"] = ""
+			
+			# Format start/end dates to dd/mm/yyyy
+			row["event_start_date"] = _fmt_date(row.get("event_start_date"))
+			row["event_end_date"] = _fmt_date(row.get("event_end_date"))
 			
 		return {"data": data}
 
@@ -1041,7 +1320,7 @@ def get_booking_export(academy=None, hall=None, status=None, search_name=None):
 		return {"error": str(e)}
 
 @frappe.whitelist()
-def update_booking_event_planning(booking_id, event_planning_data, no_of_participants=None, no_of_participants_international=None):
+def update_booking_event_planning(booking_id, event_planning_data, no_of_participants=None, no_of_participants_international=None, event_title=None, description=None):
 	try:
 		# 1. Permission Check
 		user = frappe.session.user
@@ -1071,6 +1350,12 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 		if no_of_participants_international is not None:
 			doc.no_of_participants_international = no_of_participants_international
 
+		if event_title is not None:
+			doc.event_title = event_title
+			
+		if description is not None:
+			doc.description = description
+
 
 		# Track changes for logging
 		event_planning_changes = []
@@ -1086,19 +1371,28 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 					if child.name == row_name:
 						# Log changes for this row
 						changes = []
-						if row_data.get("hall") and row_data.get("hall") != child.hall:
+						if row_data.get("hall") and str(row_data.get("hall")) != str(child.hall):
 							old_hall = frappe.db.get_value("Hall Master", child.hall, "hall_name") or child.hall
 							new_hall = frappe.db.get_value("Hall Master", row_data.get("hall"), "hall_name") or row_data.get("hall")
 							changes.append(f"Hall changed from {old_hall} to {new_hall}")
 						
-						if row_data.get("booking_type") and row_data.get("booking_type") != child.booking_type:
+						if row_data.get("booking_type") and str(row_data.get("booking_type")) != str(child.booking_type):
 							changes.append(f"Booking Type changed from {child.booking_type} to {row_data.get('booking_type')}")
+						
+						old_end = str(child.event_end_time)
+						new_end = str(row_data.get("event_end_time"))
+						if row_data.get("event_end_time") and old_end != new_end and not old_end.startswith(new_end):
+							changes.append(f"Event End Time changed from {child.event_end_time} to {row_data.get('event_end_time')}")
 
-						if row_data.get("event_end_time") and row_data.get("event_end_time") != child.event_end_time:
-							changes.append(f"Event End Date changed from {child.event_end_time} to {row_data.get('event_end_time')}")
-
-						if row_data.get("event_start_time") and row_data.get("event_start_time") != child.event_start_time:
-							changes.append(f"Event Start Date changed from {child.event_start_time} to {row_data.get('event_start_time')}")	
+						old_start = str(child.event_start_time)
+						new_start = str(row_data.get("event_start_time"))
+						if row_data.get("event_start_time") and old_start != new_start and not old_start.startswith(new_start):
+							changes.append(f"Event Start Time changed from {child.event_start_time} to {row_data.get('event_start_time')}")	
+						
+						old_date = str(child.event_date)
+						new_date = str(row_data.get("event_date"))
+						if row_data.get("event_date") and old_date != new_date:
+							changes.append(f"Event Date changed from {child.event_date} to {row_data.get('event_date')}")
 
 						if changes:
 							event_planning_changes.append(f"Row {child.idx}: {', '.join(changes)}")
@@ -1106,6 +1400,7 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 						# Apply updates 
 						child.hall = row_data.get("hall") or child.hall
 						child.booking_type = row_data.get("booking_type") or child.booking_type
+						child.event_date = row_data.get("event_date") or child.event_date
 						child.event_start_time = row_data.get("event_start_time") or child.event_start_time
 						child.event_end_time = row_data.get("event_end_time") or child.event_end_time
 
@@ -1118,6 +1413,7 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 					doc.append("event_planning", {
 						"hall": row_data.get("hall"),
 						"booking_type": row_data.get("booking_type"),
+						"event_date": row_data.get("event_date"),
 						"event_start_time": row_data.get("event_start_time"),
 						"event_end_time": row_data.get("event_end_time")
 					})
@@ -1128,6 +1424,7 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 				doc.append("event_planning", {
 					"hall": row_data.get("hall"),
 					"booking_type": row_data.get("booking_type"),
+					"event_date": row_data.get("event_date"),
 					"event_start_time": row_data.get("event_start_time"),
 					"event_end_time": row_data.get("event_end_time")
 				})
@@ -1141,6 +1438,10 @@ def update_booking_event_planning(booking_id, event_planning_data, no_of_partici
 				details.append(f"No. of Participants updated to {no_of_participants}")
 			if no_of_participants_international is not None:
 				details.append(f"No. of International Participants updated to {no_of_participants_international}")
+			if event_title is not None:
+				details.append(f"Event Title updated to {event_title}")
+			if description is not None:
+				details.append(f"Description updated to {description}")
 			
 			if event_planning_changes:
 				details.extend(event_planning_changes)
@@ -1245,6 +1546,31 @@ def cancel_booking(booking_id, cancel_comment=None):
 			)
 		except:
 			pass
+
+		# ── EMAIL: Trigger 5 — Cancel Requested ──
+		try:
+			requestor_email = doc.email or doc.owner
+			requestor_name = doc.full_name or frappe.utils.get_fullname(doc.owner)
+			_send_booking_email(
+				to=[requestor_email],
+				subject="Cancel Request Submitted",
+				message="Your cancellation request has been submitted and is now awaiting approval.",
+				doc=doc,
+				recipient_name=requestor_name,
+				redirect_path="/my-bookings"
+			)
+			if first_approver_name:
+				approver_fullname = frappe.utils.get_fullname(first_approver_name)
+				_send_booking_email(
+					to=[first_approver_name],
+					subject="Action Required: Cancel Approval",
+					message="A cancellation request requires your approval. Please review the details below.",
+					doc=doc,
+					recipient_name=approver_fullname,
+					redirect_path="/bookings"
+				)
+		except Exception as e:
+			frappe.log_error(title="Cancel Request Email Error", message=str(e))
 
 		return {
 			"message": "Cancellation request submitted successfully",
@@ -1393,7 +1719,8 @@ def check_pending_attendance():
 				"event_end_date": ["<", today],
 				"attendence_submitted": 0,
 				"is_approved": 1,
-				"is_cancelled": 0
+				"is_cancelled": 0,
+				"is_external": 1
 			},
 			fields=[
 				"name", "booking_id", "event_title", "academy",
@@ -1406,5 +1733,40 @@ def check_pending_attendance():
 
 	except Exception as e:
 		frappe.log_error(title="Check Pending Attendance Error", message=str(e))
+		frappe.local.response['http_status_code'] = 500
+		return {"error": str(e)}
+
+@frappe.whitelist()
+def delete_event_planning(event_planning_name):
+	"""
+	Delete (soft delete) an event planning row by setting is_deleted=1.
+	"""
+	try:
+		if not frappe.db.exists("Event Planning Child", event_planning_name):
+			frappe.local.response['http_status_code'] = 404
+			return {"message": "Event planning not found"}
+			
+		child_doc = frappe.get_doc("Event Planning Child", event_planning_name)
+		child_doc.db_set("is_deleted", 1)
+		
+		# Trigger parent save to update dates
+		parent_doc = frappe.get_doc("Booking", child_doc.parent)
+		parent_doc.save(ignore_permissions=True)
+		
+		try:
+			event_date = child_doc.get("event_date")
+			hall = child_doc.get("hall")
+			log_booking_action(
+				child_doc.parent,
+				"Event Planning Deleted",
+				comment=f"Deleted event planning for date {event_date} for hall {hall}"
+			)
+		except Exception:
+			pass
+			
+		return {"message": "Event planning deleted successfully"}
+		
+	except Exception as e:
+		frappe.log_error(title="Delete Event Planning Error", message=str(e))
 		frappe.local.response['http_status_code'] = 500
 		return {"error": str(e)}

@@ -40,6 +40,104 @@ def generate_club_booking_id():
 	return f"{prefix}{next_num:05d}"
 
 
+
+def _send_booking_email(to, subject, message, doc, recipient_name, redirect_path=""):
+	"""
+	Helper method to send an email notification.
+	"""
+	if not to:
+		return
+
+	frontend_url = frappe.utils.get_url()
+	doc_link = f"{frontend_url}{redirect_path}"
+	
+	html_content = frappe.render_template("""
+<div style="font-family: Arial, sans-serif; font-size: 14px; color: #333;">
+    
+    <p>Hello {{ recipient_name }},</p>
+
+    <p>{{ message }}</p>
+
+    <hr style="margin: 16px 0;" />
+
+    <h4>Booking Details</h4>
+    <table cellpadding="6" cellspacing="0" border="0">
+        <tr><td><b>Booking ID:</b></td><td>{{ doc.club_booking_id }}</td></tr>
+        <tr><td><b>Guest Region:</b></td><td>{{ doc.guest_region }}</td></tr>
+        <tr><td><b>Event Name:</b></td><td>{{ doc.event_name }}</td></tr>
+        <tr><td><b>From Date:</b></td><td>{{ doc.from_date }}</td></tr>
+        <tr><td><b>To Date:</b></td><td>{{ doc.to_date }}</td></tr>
+        {% if doc.get('cancel_comment') %}
+        <tr><td><b>Cancel Comment:</b></td><td>{{ doc.cancel_comment }}</td></tr>
+        {% endif %}
+    </table>
+
+    <br/>
+
+    <p>
+        <a href="{{ doc_link }}" 
+           style="background:#4f46e5;color:#fff;padding:8px 12px;text-decoration:none;border-radius:6px;">
+           View Booking
+        </a>
+    </p>
+
+    <br/>
+    <p>Thanks,<br/>Academy Team</p>
+
+</div>
+	""", {
+		"recipient_name": recipient_name,
+		"message": message,
+		"doc": doc,
+		"doc_link": doc_link
+	})
+	
+	frappe.sendmail(
+		recipients=to,
+		subject=subject,
+		message=html_content,
+		now=True
+	)
+
+def log_booking_action(booking_id, action, comment=None, remark=None, status=None):
+	"""
+	Helper to create a Booking Log entry.
+	"""
+	try:
+		user = frappe.session.user
+		
+		roles = frappe.get_roles(user)
+		user_role = "User"
+		if "System Manager" in roles or "Club Admin" in roles:
+			user_role = "Admin" 
+		elif "Club User" in roles:
+			user_role = "Requestor"
+		
+		try:
+			owner = frappe.db.get_value("Club Booking", booking_id, "owner")
+			if owner == user:
+				user_role = "Requestor"
+			
+			if action in ["Approved", "Rejected", "Cancellation Approved", "Cancellation Rejected"]:
+				user_role = "Admin"
+		except:
+			pass
+
+		log = frappe.get_doc({
+			"doctype": "Booking Log",
+			"club_booking": booking_id,
+			"action": action,
+			"action_by": user,
+			"user_role": user_role,
+			"comment": comment,
+			"remark": remark,
+			"status": status or frappe.db.get_value("Club Booking", booking_id, "booking_status")
+		})
+		log.insert(ignore_permissions=True)
+
+	except Exception as e:
+		frappe.log_error(title="Club Booking Log Error", message=str(e))
+
 def _parse_child_tables(data):
 	"""
 	Helper Method: Parses JSON strings for child tables.
@@ -117,40 +215,55 @@ def _sync_stay_from_food(doc):
 	if they have 'is_stay' set to true. Prevents duplicates by checking guest names.
 	"""
 	stay_list = doc.get("stay") or []
-	
+
 	for food_item in doc.get("food_and_catering") or []:
 		# Check if this item is marked for stay
 		if food_item.is_stay or food_item.both_stay_and_food:
-			guest_name = food_item.distributor_or_guest_name
-			
+			g_name = food_item.guest_name
+
 			# Ensure we have a guest name before matching to prevent blank duplicate rows
-			if not guest_name:
+			if not g_name:
 				continue
-				
+
 			# Check if there's already a stay item for this guest and check_in
 			exists = False
 			for stay_item in stay_list:
-				if stay_item.distributor_or_guest_name == guest_name and stay_item.check_in_date == food_item.check_in_date:
+				if stay_item.guest_name == g_name and stay_item.check_in_date == food_item.check_in_date:
 					exists = True
-					# Auto-update the checkout date and remark if modified in food
+					# Auto-update fields if modified in food
 					stay_item.check_out_date = food_item.check_out_date
 					stay_item.remark = food_item.remark
 					break
-			
+
 			if not exists:
 				# Append a new mirrored row to stay
 				doc.append("stay", {
-					"distributor_or_guest_name": guest_name,
+					"booking_for": food_item.booking_for,
+					"day": food_item.day,
+					"total_no_of_guest": food_item.total_no_of_guest,
+					"guest_type": food_item.guest_type,
+					"guest_name": g_name,
+					"distributor_name": food_item.distributor_name,
+					"account_name": food_item.account_name,
+					"contact_name": food_item.contact_name,
 					"designation": food_item.designation,
-					"firm_or_hospital_name": food_item.firm_or_hospital_name,
 					"repeat_guest": food_item.repeat_guest,
 					"state": food_item.state,
 					"country": food_item.country,
+					"food_preferences": food_item.food_preferences,
+					"meal_type": food_item.meal_type,
+					"veg": food_item.veg,
+					"non_veg": food_item.non_veg,
+					"jain": food_item.jain,
+					"other": food_item.other,
 					"check_in_date": food_item.check_in_date,
 					"check_out_date": food_item.check_out_date,
 					"remark": food_item.remark,
-					"is_stay": 1
+					"is_stay": 1,
+					"is_food": food_item.is_food,
+					"both_stay_and_food": food_item.both_stay_and_food,
 				})
+
 
 
 def _apply_approval_matrix(doc):
@@ -247,7 +360,34 @@ def submit_booking(**kwargs):
 			doc.insert(ignore_permissions=True)
 		else:
 			doc.save(ignore_permissions=True)
-
+			
+		log_booking_action(booking_id=doc.name, action="Submitted", status="Submitted")
+		
+		try:
+			# To Requestor
+			_send_booking_email(
+				to=[doc.get("email") or doc.owner],
+				subject="Booking Submitted",
+				message="Your booking has been submitted successfully and is now awaiting approval.",
+				doc=doc,
+				recipient_name=doc.get("full_name") or frappe.utils.get_fullname(doc.owner),
+				redirect_path="/club-booking-list"
+			)
+			# To First Approver
+			if doc.get("approver") and len(doc.approver) > 0:
+				first_approver_email = doc.approver[0].approver_name
+				first_approver_fullname = frappe.db.get_value("User", first_approver_email, "full_name") or first_approver_email
+				_send_booking_email(
+					to=[first_approver_email],
+					subject="Action Required: New Booking Approval",
+					message="A new booking requires your approval. Please review the details below.",
+					doc=doc,
+					recipient_name=first_approver_fullname,
+					redirect_path="/club-booking-list"
+				)
+		except Exception as e:
+			frappe.log_error(title="Club Booking Submit Email Error", message=str(e))
+        
 		return {
 			"status": "success",
 			"message": _("Booking Submitted Successfully for Approval."),
@@ -298,6 +438,26 @@ def get_club_booking_details(club_booking_id):
 			
 		if doc_dict.get("food_and_catering"):
 			doc_dict["food_and_catering"] = [row for row in doc_dict["food_and_catering"] if not row.get("is_deleted")]
+
+		# Resolve names for distributor, account, and contact from their respective masters
+		def resolve_names(rows):
+			if not rows: return
+			for row in rows:
+				if row.get("distributor_name"):
+					d_name = frappe.db.get_value("Master Distributor", row["distributor_name"], "distributor_name")
+					if d_name:
+						row["distributor_name"] = d_name
+				if row.get("account_name"):
+					a_name = frappe.db.get_value("Master Accounts", row["account_name"], "account_name")
+					if a_name:
+						row["account_name"] = a_name
+				if row.get("contact_name"):
+					c_name = frappe.db.get_value("Master Contacts", row["contact_name"], "contact_name")
+					if c_name:
+						row["contact_name"] = c_name
+
+		resolve_names(doc_dict.get("stay"))
+		resolve_names(doc_dict.get("food_and_catering"))
 
 		user = frappe.session.user
 
@@ -796,21 +956,69 @@ def update_club_booking_status(club_booking_id, action, remark=None):
 				
 				next_name = frappe.utils.get_fullname(next_approver_row.approver_name)
 				doc.approval_status = f"Awaiting Approval from {next_name}"
+				
+				try:
+					_send_booking_email(
+						to=[user],
+						subject="Booking Approved",
+						message="You have approved this booking. It has been forwarded to the next approver.",
+						doc=doc,
+						recipient_name=current_approver_name,
+						redirect_path="/club-booking-list"
+					)
+					_send_booking_email(
+						to=[next_approver_row.approver_name],
+						subject="Action Required: Booking Approval",
+						message="A booking requires your approval. Please review the details below.",
+						doc=doc,
+						recipient_name=next_name,
+						redirect_path="/club-booking-list"
+					)
+				except Exception as e:
+					frappe.log_error(title="Intermediate Approval Email Error", message=str(e))
+					
 			else:
 				# --- Last approver approved ---
 				doc.booking_status = "Approved"
 				doc.is_approved = 1
 				doc.approval_status = f"Approved By {current_approver_name}"
+				
+				try:
+					_send_booking_email(
+						to=[doc.get("email") or doc.owner],
+						subject="Booking Approved Fully",
+						message="Your booking has been fully approved.",
+						doc=doc,
+						recipient_name=doc.get("full_name") or frappe.utils.get_fullname(doc.owner),
+						redirect_path="/club-booking-list"
+					)
+				except Exception as e:
+					frappe.log_error(title="Final Approval Email Error", message=str(e))
 
 		elif action == "Reject":
 			# Booking Request Rejected
 			doc.is_rejected = 1
 			doc.booking_status = "Rejected"
 			doc.approval_status = f"Rejected By {current_approver_name}"
+			
+			try:
+				_send_booking_email(
+					to=[doc.get("email") or doc.owner],
+					subject="Booking Rejected",
+					message=f"Your booking has been rejected by {current_approver_name}.",
+					doc=doc,
+					recipient_name=doc.get("full_name") or frappe.utils.get_fullname(doc.owner),
+					redirect_path="/club-booking-list"
+				)
+			except Exception as e:
+				frappe.log_error(title="Rejection Email Error", message=str(e))
 
 		# Save the document with the updated statuses
 		doc.save(ignore_permissions=True)
 		frappe.db.commit()
+		
+		# Log action
+		log_booking_action(booking_id=doc.name, action="Approved" if action == "Approve" else "Rejected", remark=remark, status=doc.booking_status)
 		
 		return {
 			"status": "success",
@@ -827,3 +1035,190 @@ def update_club_booking_status(club_booking_id, action, remark=None):
 			"message": _("Failed to update booking status."), 
 			"details": str(e)
 		}
+
+@frappe.whitelist()
+def get_club_booking_audit_trail(booking_id):
+	"""
+	Fetch audit trail logs for a club booking.
+	"""
+	try:
+		if not frappe.db.exists("Club Booking", booking_id):
+			return {"message": []}
+
+		logs = frappe.get_all("Booking Log", 
+			filters={"club_booking": booking_id},
+			fields=["creation", "action", "action_by", "user_role", "comment", "status", "remark"],
+			order_by="creation asc"
+		)
+		
+		timeline = []
+		for log in logs:
+			full_name = frappe.utils.get_fullname(log.action_by)
+			
+			timeline.append({
+				"timestamp": log.creation,
+				"action": log.action,
+				"user": full_name,
+				"user_role": log.user_role,
+				"comment": log.comment or log.remark,
+				"status": log.status
+			})
+			
+		return {"message": timeline}
+
+	except Exception as e:
+		frappe.log_error("Club Booking Audit Trail Error", str(e))
+		return {"message": []}
+
+
+@frappe.whitelist()
+def get_club_booking_export(status=None, search_name=None):
+	"""
+	Export club bookings with logic based on User Role:
+	- Club Admin / System Manager: Filter by Owner OR Approver (Approver Logic)
+	- Others: Filter by Owner (User Logic)
+	- Includes Food and Catering + Stay child table data.
+	"""
+	try:
+		user = frappe.session.user
+		roles = frappe.get_roles(user)
+
+		filters = []
+		allowed_ids = None
+
+		# 1. Determine Scope based on Role
+		if "Club Admin" in roles or "System Manager" in roles:
+			# --- Approver Logic ---
+			owner_bookings = frappe.get_all("Club Booking", filters={"owner": user}, pluck="name")
+			approver_bookings = frappe.get_all(
+				"Club Approver List Child",
+				filters={"approver_name": user, "parenttype": "Club Booking"},
+				pluck="parent"
+			)
+			allowed_ids = set(owner_bookings + approver_bookings)
+
+			if not allowed_ids:
+				return {"data": []}
+		else:
+			# --- Regular User Logic ---
+			filters.append(["Club Booking", "owner", "=", user])
+
+		# 2. Search Filter
+		or_filters = []
+		if search_name:
+			search_pattern = f"%{search_name}%"
+			or_filters = [
+				["Club Booking", "club_booking_id", "like", search_pattern],
+				["Club Booking", "event_name", "like", search_pattern],
+				["Club Booking", "guest_region", "like", search_pattern],
+			]
+
+		# 3. Status Filter
+		if status and status != "all":
+			if (allowed_ids is not None) and status == "Awaiting":
+				awaiting_bookings = frappe.get_all(
+					"Club Approver List Child",
+					filters={
+						"approver_name": user,
+						"approver_status": "Awaiting",
+						"parenttype": "Club Booking"
+					},
+					pluck="parent"
+				)
+				if not awaiting_bookings:
+					return {"data": []}
+
+				allowed_ids = allowed_ids.intersection(set(awaiting_bookings))
+				if not allowed_ids:
+					return {"data": []}
+			elif status == "Approved":
+				filters.append(["Club Booking", "is_approved", "=", 1])
+			elif status == "Rejected":
+				filters.append(["Club Booking", "is_rejected", "=", 1])
+			elif status == "Cancelled":
+				filters.append(["Club Booking", "is_cancelled", "=", 1])
+			elif status == "Pending":
+				filters.append(["Club Booking", "is_submitted", "=", 1])
+				filters.append(["Club Booking", "is_approved", "=", 0])
+				filters.append(["Club Booking", "is_rejected", "=", 0])
+				filters.append(["Club Booking", "is_cancelled", "=", 0])
+			elif status == "Draft":
+				filters.append(["Club Booking", "booking_status", "=", "Draft"])
+			else:
+				filters.append(["Club Booking", "booking_status", "=", status])
+
+		# 4. Apply Final Allowed IDs (for Approver Logic)
+		if allowed_ids is not None:
+			filters.append(["Club Booking", "name", "in", list(allowed_ids)])
+
+		# Fetch All Bookings matching filters
+		data = frappe.get_all(
+			"Club Booking",
+			filters=filters,
+			or_filters=or_filters if or_filters else None,
+			fields=["*"],
+			order_by="creation desc"
+		)
+
+		if not data:
+			return {"data": []}
+
+		# Helper: Format date to dd/mm/yyyy
+		def _fmt_date(val):
+			if not val:
+				return val
+			try:
+				d = getdate(val)
+				return d.strftime("%d/%m/%Y")
+			except Exception:
+				return val
+
+		# Fetch Child Table Data (Food and Catering + Stay)
+		booking_names = [d.name for d in data]
+
+		food_data = frappe.get_all(
+			"Food and Stay Child",
+			filters={"parent": ["in", booking_names], "parentfield": "food_and_catering"},
+			fields=["*"],
+			order_by="idx asc"
+		)
+
+		stay_data = frappe.get_all(
+			"Food and Stay Child",
+			filters={"parent": ["in", booking_names], "parentfield": "stay"},
+			fields=["*"],
+			order_by="idx asc"
+		)
+
+		# Group child rows by parent
+		from collections import defaultdict
+		food_map = defaultdict(list)
+		for child in food_data:
+			if child.get("check_in_date"):
+				child["check_in_date"] = _fmt_date(child["check_in_date"])
+			if child.get("check_out_date"):
+				child["check_out_date"] = _fmt_date(child["check_out_date"])
+			food_map[child.parent].append(child)
+
+		stay_map = defaultdict(list)
+		for child in stay_data:
+			if child.get("check_in_date"):
+				child["check_in_date"] = _fmt_date(child["check_in_date"])
+			if child.get("check_out_date"):
+				child["check_out_date"] = _fmt_date(child["check_out_date"])
+			stay_map[child.parent].append(child)
+
+		# Enrich parent rows
+		for row in data:
+			row["food_and_catering"] = food_map.get(row.name, [])
+			row["stay"] = stay_map.get(row.name, [])
+			row["full_name"] = frappe.utils.get_fullname(row.get("owner"))
+			row["from_date"] = _fmt_date(row.get("from_date"))
+			row["to_date"] = _fmt_date(row.get("to_date"))
+
+		return {"data": data}
+
+	except Exception as e:
+		frappe.log_error(title="Club Booking Export Error", message=frappe.get_traceback())
+		frappe.local.response['http_status_code'] = 500
+		return {"error": str(e)}
