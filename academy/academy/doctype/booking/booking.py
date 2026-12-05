@@ -4,7 +4,7 @@
 import frappe
 from frappe.model.document import Document
 
-EVENTPORTAL_STATUS_ENDPOINT = "/api/method/eventportal.eventmanagementsystem.api.academy.updateacademy_status"
+EVENTPORTAL_STATUS_ENDPOINT = "/api/method/event_portal.event_management_system.api.academy.update_academy_status"
 
 
 class Booking(Document):
